@@ -351,6 +351,9 @@ EOF
                 "$module" > "${module}.tmp" 2>/dev/null && mv -f "${module}.tmp" "$module"
         fi
     done
+    for menu_path in /bin/menu /usr/bin/menu /usr/local/bin/menu; do
+        [[ -f "$menu_path" ]] && chmod 755 "$menu_path" 2>/dev/null || true
+    done
 }
 
 # Header
