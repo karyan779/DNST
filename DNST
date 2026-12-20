@@ -171,6 +171,146 @@ patch_slowdns_module() {
     fi
 }
 
+install_fixed_user_management() {
+    cat > /usr/local/sbin/sshplus-admin <<'EOF'
+#!/bin/bash
+set -u
+DB=/root/usuarios.db
+PASSDIR=/etc/SSHPlus/senha
+mkdir -p "$PASSDIR"
+
+users() { awk -F: '$3 >= 1000 && $1 != "nobody" {print $1}' /etc/passwd | sort; }
+limit_for() { awk -v u="$1" '$1 == u {print $2; found=1; exit} END {if (!found) print 1}' "$DB" 2>/dev/null; }
+set_limit() {
+    local u="$1" n="$2" tmp
+    tmp=$(mktemp)
+    awk -v u="$u" '$1 != u' "$DB" 2>/dev/null > "$tmp" || true
+    printf '%s %s\n' "$u" "$n" >> "$tmp"
+    install -m 600 "$tmp" "$DB"
+    rm -f "$tmp"
+}
+session_pids() { pgrep -u "$1" -f "sshd: $1@" 2>/dev/null || true; }
+session_count() { session_pids "$1" | awk 'NF {n++} END {print n+0}'; }
+choose_user() {
+    local i=0 answer
+    mapfile -t USER_LIST < <(users)
+    ((${#USER_LIST[@]})) || { echo 'No managed users found.' >&2; return 1; }
+    for u in "${USER_LIST[@]}"; do i=$((i+1)); printf '[%02d] %s\n' "$i" "$u"; done
+    read -r -p 'Select user number: ' answer
+    [[ "$answer" =~ ^[0-9]+$ ]] && ((answer >= 1 && answer <= ${#USER_LIST[@]})) || return 1
+    SELECTED_USER=${USER_LIST[$((answer-1))]}
+}
+password_menu() {
+    choose_user || { echo 'Invalid user.'; return 1; }
+    echo "Selected: $SELECTED_USER"
+    echo '[1] Change password'
+    echo '[2] Clear stored password and lock account'
+    read -r -p 'Option: ' op
+    case "$op" in
+      1) read -r -s -p 'New password: ' p; echo
+         [[ ${#p} -ge 4 ]] || { echo 'Password must contain at least 4 characters.'; return 1; }
+         printf '%s:%s\n' "$SELECTED_USER" "$p" | chpasswd
+         printf '%s\n' "$p" > "$PASSDIR/$SELECTED_USER"
+         chmod 600 "$PASSDIR/$SELECTED_USER"
+         echo 'Password changed.' ;;
+      2) usermod -L -e 1 "$SELECTED_USER"
+         pkill -KILL -u "$SELECTED_USER" 2>/dev/null || true
+         rm -f "$PASSDIR/$SELECTED_USER"
+         echo 'Password cleared, account locked, and active sessions terminated.' ;;
+      *) echo 'Invalid option.'; return 1 ;;
+    esac
+}
+remove_user() {
+    choose_user || { echo 'Invalid user.'; return 1; }
+    read -r -p "Type $SELECTED_USER to confirm deletion: " confirm
+    [[ "$confirm" == "$SELECTED_USER" ]] || { echo 'Cancelled.'; return 1; }
+    pkill -KILL -u "$SELECTED_USER" 2>/dev/null || true
+    userdel --force "$SELECTED_USER" 2>/dev/null || true
+    rm -f "$PASSDIR/$SELECTED_USER"
+    [[ -f "$DB" ]] && awk -v u="$SELECTED_USER" '$1 != u' "$DB" > "$DB.tmp" && mv -f "$DB.tmp" "$DB"
+    echo "User $SELECTED_USER deleted."
+}
+online_report() {
+    printf '%-18s %-10s %-10s\n' USER ONLINE LIMIT
+    printf '%-18s %-10s %-10s\n' '------------------' '----------' '----------'
+    while read -r u; do
+        [[ -n "$u" ]] || continue
+        printf '%-18s %-10s %-10s\n' "$u" "$(session_count "$u")" "$(limit_for "$u")"
+    done < <(users)
+}
+limit_menu() {
+    choose_user || { echo 'Invalid user.'; return 1; }
+    read -r -p "Maximum simultaneous SSH sessions for $SELECTED_USER: " n
+    [[ "$n" =~ ^[1-9][0-9]*$ ]] || { echo 'Enter a positive integer.'; return 1; }
+    set_limit "$SELECTED_USER" "$n"
+    echo "Limit set to $n."
+}
+enforce_once() {
+    while read -r u; do
+        [[ -n "$u" ]] || continue
+        local limit count pid
+        limit=$(limit_for "$u"); [[ "$limit" =~ ^[1-9][0-9]*$ ]] || limit=1
+        mapfile -t pids < <(session_pids "$u")
+        count=${#pids[@]}
+        while ((count > limit)); do
+            pid=${pids[$((count-1))]}
+            kill -TERM "$pid" 2>/dev/null || true
+            sleep 0.2
+            kill -KILL "$pid" 2>/dev/null || true
+            count=$((count-1))
+        done
+    done < <(users)
+}
+case "${1:-}" in
+  password) password_menu ;;
+  remove) remove_user ;;
+  online) online_report ;;
+  limit) limit_menu ;;
+  enforce-once) enforce_once ;;
+  *) echo 'Usage: sshplus-admin {password|remove|online|limit|enforce-once}'; exit 2 ;;
+esac
+EOF
+    chmod 755 /usr/local/sbin/sshplus-admin
+
+    for item in 'alterarsenha password' 'remover remove' 'sshmonitor online' 'alterarlimite limit'; do
+        set -- $item
+        printf '#!/bin/bash\nexec /usr/local/sbin/sshplus-admin %s\n' "$2" > "/bin/$1"
+        chmod 755 "/bin/$1"
+    done
+    cat > /bin/limiter <<'EOF'
+#!/bin/bash
+systemctl enable --now sshplus-device-limit.timer
+echo 'Real per-user SSH device limiting is enabled.'
+EOF
+    chmod 755 /bin/limiter
+    cat > /etc/systemd/system/sshplus-device-limit.service <<'EOF'
+[Unit]
+Description=SSHPlus per-user SSH session limit enforcer
+After=sshd.service network.target
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sshplus-admin enforce-once
+EOF
+    cat > /etc/systemd/system/sshplus-device-limit.timer <<'EOF'
+[Unit]
+Description=Run SSHPlus per-user SSH session limit enforcer
+[Timer]
+OnBootSec=15s
+OnUnitActiveSec=5s
+Unit=sshplus-device-limit.service
+[Install]
+WantedBy=timers.target
+EOF
+    systemctl daemon-reload
+    systemctl enable --now sshplus-device-limit.timer >/dev/null 2>&1 || true
+    for module in /bin/menu /bin/infousers; do
+        if [[ -f "$module" ]]; then
+            awk 'BEGIN {new="_ons=$(pgrep -af \"sshd: .*@\" | grep -v \"sshd: root@\" | wc -l)"} /^_ons=/{print new; next} {print}' \
+                "$module" > "${module}.tmp" 2>/dev/null && mv -f "${module}.tmp" "$module"
+        fi
+    done
+}
+
 # Header
 printf '\033[1;31m════════════════════════════════════════════════════\033[0m\n'
 printf '%40s%s%-12s\n' 'WELCOME TO SSHPLUS MANAGER' '' ''
@@ -258,6 +398,7 @@ patch_slowdns_module
 if ! systemverify; then
     echo -e "\033[1;33mSome system integration files could not be created.\033[0m"
 fi
+install_fixed_user_management
 
 # Avoid the original rm warning when the script was downloaded as DNST.
 rm -f "$HOME/Plus" "$HOME/fim" 2>/dev/null || true
